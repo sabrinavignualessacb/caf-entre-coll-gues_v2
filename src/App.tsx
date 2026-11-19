@@ -14,8 +14,10 @@ import {
   getFirebaseMetrics,
   resetFirebaseMetrics,
   FirebaseMetrics,
+  forceFetchFromServer,
+  isQuotaError,
 } from './services/coffeeService';
-import { isPersistentCacheConfigured } from './lib/firebase';
+import { isPersistentCacheConfigured, testConnection, MEMORY_FALLBACK_FLAG } from './lib/firebase';
 import { Colleague, CoffeeRound, GroupSettings, ColleagueBalance } from './types';
 import { getTheme } from './lib/themes';
 import { Header } from './components/Header';
@@ -29,7 +31,7 @@ import { AddRoundModal } from './components/AddRoundModal';
 import { SettingsModal } from './components/SettingsModal';
 import { InitialBaseModal } from './components/InitialBaseModal';
 import { WheelOfFortuneModal } from './components/WheelOfFortuneModal';
-import { PlusCircle, CheckCircle, Dices, AlertTriangle, ExternalLink, RefreshCw, CloudOff, Activity, BarChart2, X, ShieldCheck } from 'lucide-react';
+import { PlusCircle, CheckCircle, Dices, AlertTriangle, ExternalLink, RefreshCw, CloudOff, Activity, BarChart2, X, ShieldCheck, Loader2, WifiOff } from 'lucide-react';
 
 export default function App() {
   const [colleagues, setColleagues] = useState<Colleague[]>(() => {
@@ -68,6 +70,30 @@ export default function App() {
   const [manualSyncMsg, setManualSyncMsg] = useState<string | null>(null);
   const [metrics, setMetrics] = useState<FirebaseMetrics>(getFirebaseMetrics);
   const [isMetricsOpen, setIsMetricsOpen] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [isRetryingConnection, setIsRetryingConnection] = useState(false);
+
+  const handleRetryConnection = async () => {
+    setIsRetryingConnection(true);
+    setConnectionError(null);
+    try {
+      const res = await forceFetchFromServer();
+      if (!res.ok) {
+        setConnectionError(res.error || 'Connexion impossible pour le moment.');
+      } else {
+        setIsSyncing(false);
+      }
+    } finally {
+      setIsRetryingConnection(false);
+    }
+  };
+
+  const handleReloadSafeMode = () => {
+    try {
+      window.sessionStorage?.setItem(MEMORY_FALLBACK_FLAG, '1');
+    } catch {}
+    window.location.reload();
+  };
 
   const handleManualSyncAll = async () => {
     setIsManualSyncing(true);
@@ -108,6 +134,11 @@ export default function App() {
 
   // Initialize and subscribe
   useEffect(() => {
+    let hasConfirmedServerColleagues = colleagues.length > 0;
+
+    // Verify connectivity once on boot (non-blocking)
+    testConnection().catch(() => {});
+
     // Listen to Quota state
     const unsubQuota = subscribeQuotaState((exceeded) => {
       setQuotaExceeded(exceeded);
@@ -129,42 +160,36 @@ export default function App() {
     // Real-time subscriptions with cache
     const handleSubscriptionError = (err: unknown) => {
       setIsSyncing(false);
-      const str = String(err);
-      if (
-        str.includes('resource-exhausted') ||
-        str.includes('Quota limit exceeded') ||
-        str.includes('Quota exceeded') ||
-        str.includes('quota')
-      ) {
+      if (isQuotaError(err)) {
         setQuotaExceeded(true);
+      } else {
+        setConnectionError(
+          'Connexion temps réel interrompue. Vérifiez votre accès internet ou réessayez.'
+        );
       }
     };
 
     // Subscribe to Colleagues
-    const unsubscribeColleagues = subscribeColleagues((data) => {
+    const unsubscribeColleagues = subscribeColleagues((data, meta) => {
       if (data && data.length > 0) {
-        try {
-          localStorage.setItem('coffeeround_colleagues_backup', JSON.stringify(data));
-        } catch {
-          // ignore
-        }
+        hasConfirmedServerColleagues = true;
+        setConnectionError(null);
         setColleagues(data);
-      } else {
+        setIsSyncing(false);
+      } else if (meta && !meta.fromCache) {
+        // Server explicitly confirmed 0 colleagues
+        hasConfirmedServerColleagues = true;
+        setConnectionError(null);
         setColleagues((prev) => (prev.length > 0 ? prev : data));
+        setIsSyncing(false);
       }
-      setIsSyncing(false);
     }, handleSubscriptionError);
 
     // Subscribe to Rounds
-    const unsubscribeRounds = subscribeCoffeeRounds((data) => {
+    const unsubscribeRounds = subscribeCoffeeRounds((data, meta) => {
       if (data && data.length > 0) {
-        try {
-          localStorage.setItem('coffeeround_rounds_backup', JSON.stringify(data));
-        } catch {
-          // ignore
-        }
         setRounds(data);
-      } else {
+      } else if (meta && !meta.fromCache) {
         setRounds((prev) => (prev.length > 0 ? prev : data));
       }
     }, handleSubscriptionError);
@@ -172,16 +197,26 @@ export default function App() {
     // Subscribe to Settings
     const unsubscribeSettings = subscribeSettings((data) => {
       if (data) {
-        try {
-          localStorage.setItem('coffeeround_settings_backup', JSON.stringify(data));
-        } catch {
-          // ignore
-        }
         setSettings(data);
       }
     }, handleSubscriptionError);
 
+    // Fresh-device watchdog: if 6s pass with 0 colleagues and no server snapshot yet, trigger one-shot direct server fetch
+    const watchdogTimer = setTimeout(() => {
+      if (!hasConfirmedServerColleagues) {
+        forceFetchFromServer().then((res) => {
+          setIsSyncing(false);
+          if (!res.ok) {
+            setConnectionError(res.error || 'Délai de connexion dépassé.');
+          } else {
+            setConnectionError(null);
+          }
+        });
+      }
+    }, 6000);
+
     return () => {
+      clearTimeout(watchdogTimer);
       unsubQuota();
       unsubPending();
       unsubMetrics();
@@ -362,6 +397,37 @@ export default function App() {
           </div>
         )}
 
+        {/* Connection Problem Banner (shown when fresh device cannot reach Firestore) */}
+        {connectionError && (
+          <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-3.5 text-rose-950 shadow-sm space-y-2 text-xs">
+            <div className="flex items-start gap-2.5">
+              <WifiOff className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+              <div className="flex-1 space-y-1">
+                <p className="font-bold text-rose-900">Problème de connexion à la base partagée</p>
+                <p className="text-rose-800">{connectionError}</p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleRetryConnection}
+                    disabled={isRetryingConnection}
+                    className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRetryingConnection ? 'animate-spin' : ''}`} />
+                    <span>{isRetryingConnection ? 'Connexion...' : 'Réessayer'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleReloadSafeMode}
+                    className="px-3 py-1.5 bg-white hover:bg-rose-100 border border-rose-300 text-rose-900 font-semibold rounded-xl text-xs transition-all cursor-pointer"
+                  >
+                    Mode compatible (sans cache)
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* TAB 1: DASHBOARD / TOURNÉES (100% ZÉRO SCROLL SUR MOBILE) */}
         {activeTab === 'dashboard' && (
           <div className="space-y-2 sm:space-y-3">
@@ -374,15 +440,25 @@ export default function App() {
               onAddRoundForDate={handleOpenAddRoundForDate}
             />
 
-            {/* 2. Spotlight Card: Next Payer with Transparent Justification, Tie Wheel & Cumulative Counters */}
-            <NextPayerCard
-              balances={balances}
-              settings={settings}
-              theme={theme}
-              onSelectPayer={handleOpenAddRoundForPayer}
-              colleagues={colleagues}
-              onOpenFullWheel={() => setIsWheelOpen(true)}
-            />
+            {/* 2. Spotlight Card: Loading state on fresh device vs Next Payer */}
+            {colleagues.length === 0 && isSyncing ? (
+              <div className={`${theme.cardBg} border ${theme.cardBorder} rounded-2xl sm:rounded-3xl p-6 text-center text-slate-800 shadow-xs space-y-2`}>
+                <Loader2 className="w-6 h-6 text-slate-600 animate-spin mx-auto" />
+                <h3 className="font-bold text-sm text-slate-800">Connexion à l'équipe en cours...</h3>
+                <p className="text-[11px] text-slate-500">
+                  Récupération des collègues et des tournées partagées.
+                </p>
+              </div>
+            ) : (
+              <NextPayerCard
+                balances={balances}
+                settings={settings}
+                theme={theme}
+                onSelectPayer={handleOpenAddRoundForPayer}
+                colleagues={colleagues}
+                onOpenFullWheel={() => setIsWheelOpen(true)}
+              />
+            )}
 
             {/* Quick direct shortcut to the complete balances tab */}
             <div className="text-center pt-0.5">

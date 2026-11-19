@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { GroupSettings, Colleague, ColleagueBalance, ThemeId } from '../types';
 import { saveGroupSettings, resetAllRounds, resetColleagueCounter } from '../services/coffeeService';
 import { THEMES, ThemeConfig } from '../lib/themes';
@@ -21,8 +21,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   balances,
   onResetDemoData,
 }) => {
-  if (!isOpen) return null;
-
   const [groupName, setGroupName] = useState(settings.groupName || 'Pause Café Équipe');
   const [pricePerCup, setPricePerCup] = useState(settings.pricePerCup || 1.20);
   const [currency, setCurrency] = useState(settings.currency || '€');
@@ -36,6 +34,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     colleagues.length > 0 ? colleagues[0].id : ''
   );
   const [isResetting, setIsResetting] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setGroupName(settings.groupName || 'Pause Café Équipe');
+      setPricePerCup(settings.pricePerCup || 1.20);
+      setCurrency(settings.currency || '€');
+      setSelectedTheme(settings.theme || 'epure_slate');
+      setIsSaving(false);
+      if (!selectedColleagueId && colleagues.length > 0) {
+        setSelectedColleagueId(colleagues[0].id);
+      }
+    }
+  }, [isOpen, settings, colleagues, selectedColleagueId]);
+
+  if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

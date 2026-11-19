@@ -22,21 +22,22 @@ export const HolidayModal: React.FC<HolidayModalProps> = ({
   colleague,
   onSaveHoliday,
 }) => {
-  if (!isOpen || !colleague) return null;
-
   const todayStr = getLocalDateStr();
-  const holidayInfo = getColleagueHolidayInfo(colleague);
-
-  const [startDate, setStartDate] = useState(colleague.holidayStartDate || todayStr);
-  const [endDate, setEndDate] = useState(colleague.holidayEndDate || '');
+  const [startDate, setStartDate] = useState(colleague?.holidayStartDate || todayStr);
+  const [endDate, setEndDate] = useState(colleague?.holidayEndDate || '');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
-    if (colleague) {
+    if (isOpen && colleague) {
       setStartDate(colleague.holidayStartDate || todayStr);
       setEndDate(colleague.holidayEndDate || '');
+      setIsSubmitting(false);
     }
-  }, [colleague, todayStr]);
+  }, [isOpen, colleague, todayStr]);
+
+  if (!isOpen || !colleague) return null;
+
+  const holidayInfo = getColleagueHolidayInfo(colleague);
 
   // Quick preset helper
   const handleApplyPreset = (days: number) => {

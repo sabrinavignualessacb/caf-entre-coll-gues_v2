@@ -8,6 +8,8 @@ import {
   query,
   orderBy,
   getDocs,
+  getDocsFromServer,
+  getDocFromServer,
   deleteField,
   limit,
   writeBatch,
@@ -19,6 +21,89 @@ const COLLEAGUES_COLLECTION = 'colleagues';
 const ROUNDS_COLLECTION = 'coffee_rounds';
 const SETTINGS_COLLECTION = 'group_settings';
 const DEFAULT_SETTINGS_DOC = 'main';
+
+const WRITE_TIMEOUT_MS = 4500;
+const READ_TIMEOUT_MS = 8000;
+
+// ============================================================================
+// 0. STRUCTURED FIRESTORE ERROR HANDLER
+// ============================================================================
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function isPermissionError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    msg.includes('permission-denied') ||
+    msg.includes('Missing or insufficient permissions') ||
+    msg.includes('PERMISSION_DENIED')
+  );
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: null,
+      email: null,
+      emailVerified: null,
+      isAnonymous: null,
+      tenantId: null,
+      providerInfo: [],
+    },
+    operationType,
+    path,
+  };
+  const serialized = JSON.stringify(errInfo);
+  console.error('Firestore Error: ', serialized);
+  throw new Error(serialized);
+}
+
+class WriteTimeoutError extends Error {
+  constructor() {
+    super('FIRESTORE_WRITE_TIMEOUT');
+    this.name = 'WriteTimeoutError';
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new WriteTimeoutError()), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
 
 // Default Group Settings
 export const DEFAULT_SETTINGS: GroupSettings = {
@@ -46,14 +131,13 @@ const QUOTA_TIMESTAMP_KEY = 'coffeeround_quota_timestamp';
 
 // ============================================================================
 // 1. IN-MEMORY & CROSS-TAB DIAGNOSTIC INSTRUMENTATION
-// Note: Client-side event tracking only. This is NOT a server billing meter.
 // ============================================================================
 export interface FirebaseMetrics {
-  cachedDocsRendered: number;   // Documents rendered from local IndexedDB cache
-  liveUpdatesReceived: number;  // Real-time document updates/deltas received during session
-  writesSent: number;           // Write operations initiated by the user
-  deletesSent: number;          // Delete operations initiated by the user
-  activeListenersCount: number; // Number of active singleton subscription channels
+  cachedDocsRendered: number;
+  liveUpdatesReceived: number;
+  writesSent: number;
+  deletesSent: number;
+  activeListenersCount: number;
   listenerCreations: number;
   listenerCleanups: number;
   lastOperation: string;
@@ -74,7 +158,6 @@ const metrics: FirebaseMetrics = {
 
 const metricsSubscribers = new Set<(m: FirebaseMetrics) => void>();
 
-// Cross-tab metrics sync via BroadcastChannel (Web standard)
 let metricsChannel: BroadcastChannel | null = null;
 try {
   if (typeof BroadcastChannel !== 'undefined') {
@@ -82,14 +165,15 @@ try {
     metricsChannel.onmessage = (event) => {
       if (event.data && event.data.type === 'SYNC_METRICS') {
         const remote = event.data.metrics as FirebaseMetrics;
-        // Merge counters
         metrics.cachedDocsRendered = Math.max(metrics.cachedDocsRendered, remote.cachedDocsRendered);
         metrics.liveUpdatesReceived = Math.max(metrics.liveUpdatesReceived, remote.liveUpdatesReceived);
         metrics.writesSent = Math.max(metrics.writesSent, remote.writesSent);
         metrics.deletesSent = Math.max(metrics.deletesSent, remote.deletesSent);
         metrics.lastOperation = remote.lastOperation;
         metricsSubscribers.forEach((cb) => {
-          try { cb({ ...metrics }); } catch {}
+          try {
+            cb({ ...metrics });
+          } catch {}
         });
       }
     };
@@ -101,9 +185,7 @@ function notifyMetrics(operation: string) {
   metricsSubscribers.forEach((cb) => {
     try {
       cb({ ...metrics });
-    } catch {
-      // ignore subscriber error
-    }
+    } catch {}
   });
 
   if (metricsChannel) {
@@ -245,7 +327,13 @@ try {
   if (saved) latestFirestoreRounds = JSON.parse(saved);
 } catch {}
 
-const roundSubscribers = new Set<(rounds: CoffeeRound[]) => void>();
+export interface SnapshotStatus {
+  fromCache: boolean;
+  hasPendingWrites: boolean;
+}
+
+type RoundCallback = (rounds: CoffeeRound[], meta?: SnapshotStatus) => void;
+const roundSubscribers = new Set<RoundCallback>();
 
 export function getCombinedRounds(): CoffeeRound[] {
   const pending = getPendingRounds();
@@ -272,7 +360,6 @@ export function getCombinedRounds(): CoffeeRound[] {
   });
 
   const list = Array.from(combinedMap.values());
-  // Sort date desc
   list.sort((a, b) => {
     const timeA = new Date(a.date).getTime() || 0;
     const timeB = new Date(b.date).getTime() || 0;
@@ -282,40 +369,57 @@ export function getCombinedRounds(): CoffeeRound[] {
   return list;
 }
 
-export function notifyRoundSubscribers() {
+export function notifyRoundSubscribers(meta?: SnapshotStatus) {
   const combined = getCombinedRounds();
   try {
-    localStorage.setItem('coffeeround_rounds_backup', JSON.stringify(combined));
+    if (combined.length > 0 || (meta && !meta.fromCache)) {
+      localStorage.setItem('coffeeround_rounds_backup', JSON.stringify(combined));
+    }
   } catch {}
-  roundSubscribers.forEach((cb) => cb(combined));
+  roundSubscribers.forEach((cb) => cb(combined, meta));
 }
 
 // ============================================================================
-// 4. SINGLETON LISTENER MANAGERS (Prevents duplicate onSnapshot subscriptions)
+// 4. SINGLETON LISTENER MANAGERS (StrictMode-safe with 150ms teardown grace)
 // ============================================================================
 
 // --- Colleagues Singleton Listener ---
 let colleaguesUnsub: (() => void) | null = null;
-const colleaguesSubscribers = new Set<(colleagues: Colleague[]) => void>();
+let colleaguesCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+type ColleaguesCallback = (colleagues: Colleague[], meta?: SnapshotStatus) => void;
+const colleaguesSubscribers = new Set<ColleaguesCallback>();
 let cachedColleagues: Colleague[] = [];
 try {
   const saved = localStorage.getItem('coffeeround_colleagues_backup');
   if (saved) cachedColleagues = JSON.parse(saved);
 } catch {}
 
+function notifyColleaguesSubscribers(meta?: SnapshotStatus) {
+  try {
+    if (cachedColleagues.length > 0 || (meta && !meta.fromCache)) {
+      localStorage.setItem('coffeeround_colleagues_backup', JSON.stringify(cachedColleagues));
+    }
+  } catch {}
+  colleaguesSubscribers.forEach((cb) => cb(cachedColleagues, meta));
+}
+
 export function subscribeColleagues(
-  callback: (colleagues: Colleague[]) => void,
+  callback: ColleaguesCallback,
   onError?: (error: unknown) => void
 ): () => void {
+  if (colleaguesCleanupTimer) {
+    clearTimeout(colleaguesCleanupTimer);
+    colleaguesCleanupTimer = null;
+  }
+
   colleaguesSubscribers.add(callback);
 
   // Deliver cached data synchronously
   if (cachedColleagues.length > 0) {
-    callback(cachedColleagues);
+    callback(cachedColleagues, { fromCache: true, hasPendingWrites: false });
   }
 
-  // Only open ONE onSnapshot connection to Firestore for the entire app
-  if (colleaguesSubscribers.size === 1 && !colleaguesUnsub) {
+  if (!colleaguesUnsub) {
     metrics.listenerCreations++;
     metrics.activeListenersCount++;
     notifyMetrics('Écouteur Collègues connecté');
@@ -327,6 +431,7 @@ export function subscribeColleagues(
       { includeMetadataChanges: true },
       (snapshot) => {
         const isFromCache = snapshot.metadata.fromCache;
+        const hasPendingWrites = snapshot.metadata.hasPendingWrites;
         if (isFromCache) {
           if (initialCacheRead) {
             initialCacheRead = false;
@@ -334,6 +439,7 @@ export function subscribeColleagues(
             notifyMetrics(`Cache local Collègues (${snapshot.size} docs)`);
           }
         } else {
+          setGlobalQuotaExceeded(false);
           const deltaCount = snapshot.docChanges().length;
           if (deltaCount > 0) {
             metrics.liveUpdatesReceived += deltaCount;
@@ -343,19 +449,29 @@ export function subscribeColleagues(
           }
         }
 
-        cachedColleagues = snapshot.docs.map((d) => ({
+        const fetched = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<Colleague, 'id'>),
         }));
-        try {
-          localStorage.setItem('coffeeround_colleagues_backup', JSON.stringify(cachedColleagues));
-        } catch {}
-        colleaguesSubscribers.forEach((cb) => cb(cachedColleagues));
+
+        // Avoid wiping out an existing non-empty cache if an initial empty cache frame arrives before server sync
+        if (!(isFromCache && fetched.length === 0 && cachedColleagues.length > 0)) {
+          cachedColleagues = fetched;
+        }
+        notifyColleaguesSubscribers({ fromCache: isFromCache, hasPendingWrites });
       },
       (error) => {
         console.error('Error listening to colleagues:', error);
         if (isQuotaError(error)) {
           setGlobalQuotaExceeded(true);
+        }
+        if (isPermissionError(error)) {
+          try {
+            handleFirestoreError(error, OperationType.GET, COLLEAGUES_COLLECTION);
+          } catch (structuredErr) {
+            if (onError) onError(structuredErr);
+            return;
+          }
         }
         if (onError) onError(error);
       }
@@ -364,35 +480,42 @@ export function subscribeColleagues(
 
   return () => {
     colleaguesSubscribers.delete(callback);
-    // Unsubscribe from Firestore only when ALL app components unmounted
     if (colleaguesSubscribers.size === 0 && colleaguesUnsub) {
-      colleaguesUnsub();
-      colleaguesUnsub = null;
-      metrics.activeListenersCount = Math.max(0, metrics.activeListenersCount - 1);
-      metrics.listenerCleanups++;
-      notifyMetrics('Écouteur Collègues fermé');
+      colleaguesCleanupTimer = setTimeout(() => {
+        if (colleaguesSubscribers.size === 0 && colleaguesUnsub) {
+          colleaguesUnsub();
+          colleaguesUnsub = null;
+          metrics.activeListenersCount = Math.max(0, metrics.activeListenersCount - 1);
+          metrics.listenerCleanups++;
+          notifyMetrics('Écouteur Collègues fermé');
+        }
+      }, 150);
     }
   };
 }
 
 // --- Coffee Rounds Singleton Listener ---
 let roundsUnsub: (() => void) | null = null;
+let roundsCleanupTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function subscribeCoffeeRounds(
-  callback: (rounds: CoffeeRound[]) => void,
+  callback: RoundCallback,
   onError?: (error: unknown) => void,
   maxRounds: number = 250
 ): () => void {
-  roundSubscribers.add(callback);
-
-  // Deliver initial combined rounds synchronously
-  const initial = getCombinedRounds();
-  if (initial.length > 0) {
-    callback(initial);
+  if (roundsCleanupTimer) {
+    clearTimeout(roundsCleanupTimer);
+    roundsCleanupTimer = null;
   }
 
-  // Only open ONE onSnapshot connection to Firestore for the entire app
-  if (roundSubscribers.size === 1 && !roundsUnsub) {
+  roundSubscribers.add(callback);
+
+  const initial = getCombinedRounds();
+  if (initial.length > 0) {
+    callback(initial, { fromCache: true, hasPendingWrites: false });
+  }
+
+  if (!roundsUnsub) {
     metrics.listenerCreations++;
     metrics.activeListenersCount++;
     notifyMetrics('Écouteur Tournées connecté');
@@ -409,6 +532,7 @@ export function subscribeCoffeeRounds(
       { includeMetadataChanges: true },
       (snapshot) => {
         const isFromCache = snapshot.metadata.fromCache;
+        const hasPendingWrites = snapshot.metadata.hasPendingWrites;
         if (isFromCache) {
           if (initialCacheRead) {
             initialCacheRead = false;
@@ -425,11 +549,15 @@ export function subscribeCoffeeRounds(
           }
         }
 
-        latestFirestoreRounds = snapshot.docs.map((d) => ({
+        const fetched = snapshot.docs.map((d) => ({
           id: d.id,
           ...(d.data() as Omit<CoffeeRound, 'id'>),
         }));
-        notifyRoundSubscribers();
+
+        if (!(isFromCache && fetched.length === 0 && latestFirestoreRounds.length > 0)) {
+          latestFirestoreRounds = fetched;
+        }
+        notifyRoundSubscribers({ fromCache: isFromCache, hasPendingWrites });
       },
       (error) => {
         console.error('Error listening to coffee rounds:', error);
@@ -444,20 +572,25 @@ export function subscribeCoffeeRounds(
 
   return () => {
     roundSubscribers.delete(callback);
-    // Unsubscribe from Firestore only when ALL app components unmounted
     if (roundSubscribers.size === 0 && roundsUnsub) {
-      roundsUnsub();
-      roundsUnsub = null;
-      metrics.activeListenersCount = Math.max(0, metrics.activeListenersCount - 1);
-      metrics.listenerCleanups++;
-      notifyMetrics('Écouteur Tournées fermé');
+      roundsCleanupTimer = setTimeout(() => {
+        if (roundSubscribers.size === 0 && roundsUnsub) {
+          roundsUnsub();
+          roundsUnsub = null;
+          metrics.activeListenersCount = Math.max(0, metrics.activeListenersCount - 1);
+          metrics.listenerCleanups++;
+          notifyMetrics('Écouteur Tournées fermé');
+        }
+      }, 150);
     }
   };
 }
 
 // --- Settings Singleton Listener ---
 let settingsUnsub: (() => void) | null = null;
-const settingsSubscribers = new Set<(settings: GroupSettings) => void>();
+let settingsCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+type SettingsCallback = (settings: GroupSettings, meta?: SnapshotStatus) => void;
+const settingsSubscribers = new Set<SettingsCallback>();
 let cachedSettings: GroupSettings = DEFAULT_SETTINGS;
 try {
   const saved = localStorage.getItem('coffeeround_settings_backup');
@@ -465,13 +598,18 @@ try {
 } catch {}
 
 export function subscribeSettings(
-  callback: (settings: GroupSettings) => void,
+  callback: SettingsCallback,
   onError?: (error: unknown) => void
 ): () => void {
-  settingsSubscribers.add(callback);
-  callback(cachedSettings);
+  if (settingsCleanupTimer) {
+    clearTimeout(settingsCleanupTimer);
+    settingsCleanupTimer = null;
+  }
 
-  if (settingsSubscribers.size === 1 && !settingsUnsub) {
+  settingsSubscribers.add(callback);
+  callback(cachedSettings, { fromCache: true, hasPendingWrites: false });
+
+  if (!settingsUnsub) {
     metrics.listenerCreations++;
     metrics.activeListenersCount++;
     notifyMetrics('Écouteur Paramètres connecté');
@@ -483,6 +621,7 @@ export function subscribeSettings(
       { includeMetadataChanges: true },
       (snapshot) => {
         const isFromCache = snapshot.metadata.fromCache;
+        const hasPendingWrites = snapshot.metadata.hasPendingWrites;
         if (isFromCache) {
           if (initialCacheRead) {
             initialCacheRead = false;
@@ -497,13 +636,15 @@ export function subscribeSettings(
 
         if (snapshot.exists()) {
           cachedSettings = snapshot.data() as GroupSettings;
-        } else {
+        } else if (!isFromCache) {
           cachedSettings = DEFAULT_SETTINGS;
         }
         try {
           localStorage.setItem('coffeeround_settings_backup', JSON.stringify(cachedSettings));
         } catch {}
-        settingsSubscribers.forEach((cb) => cb(cachedSettings));
+        settingsSubscribers.forEach((cb) =>
+          cb(cachedSettings, { fromCache: isFromCache, hasPendingWrites })
+        );
       },
       (error) => {
         console.error('Error listening to settings:', error);
@@ -518,13 +659,90 @@ export function subscribeSettings(
   return () => {
     settingsSubscribers.delete(callback);
     if (settingsSubscribers.size === 0 && settingsUnsub) {
-      settingsUnsub();
-      settingsUnsub = null;
-      metrics.activeListenersCount = Math.max(0, metrics.activeListenersCount - 1);
-      metrics.listenerCleanups++;
-      notifyMetrics('Écouteur Paramètres fermé');
+      settingsCleanupTimer = setTimeout(() => {
+        if (settingsSubscribers.size === 0 && settingsUnsub) {
+          settingsUnsub();
+          settingsUnsub = null;
+          metrics.activeListenersCount = Math.max(0, metrics.activeListenersCount - 1);
+          metrics.listenerCleanups++;
+          notifyMetrics('Écouteur Paramètres fermé');
+        }
+      }, 150);
     }
   };
+}
+
+/**
+ * One-shot recovery fetch when a fresh client hasn't received any server snapshot
+ * (e.g. blocked WebChannel or stalled IndexedDB lease). Zero extra reads in normal flow.
+ */
+export async function forceFetchFromServer(): Promise<{
+  ok: boolean;
+  colleaguesCount: number;
+  error?: string;
+}> {
+  try {
+    const [colSnap, roundsSnap, settingsSnap] = await withTimeout(
+      Promise.all([
+        getDocsFromServer(query(collection(db, COLLEAGUES_COLLECTION))),
+        getDocsFromServer(query(collection(db, ROUNDS_COLLECTION), orderBy('date', 'desc'), limit(250))),
+        getDocFromServer(doc(db, SETTINGS_COLLECTION, DEFAULT_SETTINGS_DOC)),
+      ]),
+      READ_TIMEOUT_MS
+    );
+
+    setGlobalQuotaExceeded(false);
+
+    cachedColleagues = colSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<Colleague, 'id'>),
+    }));
+    notifyColleaguesSubscribers({ fromCache: false, hasPendingWrites: false });
+
+    latestFirestoreRounds = roundsSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<CoffeeRound, 'id'>),
+    }));
+    notifyRoundSubscribers({ fromCache: false, hasPendingWrites: false });
+
+    if (settingsSnap.exists()) {
+      cachedSettings = settingsSnap.data() as GroupSettings;
+      try {
+        localStorage.setItem('coffeeround_settings_backup', JSON.stringify(cachedSettings));
+      } catch {}
+      settingsSubscribers.forEach((cb) =>
+        cb(cachedSettings, { fromCache: false, hasPendingWrites: false })
+      );
+    }
+
+    notifyMetrics(`Récupération serveur directe (${cachedColleagues.length} col.)`);
+    return { ok: true, colleaguesCount: cachedColleagues.length };
+  } catch (err) {
+    console.warn('forceFetchFromServer failed:', err);
+    if (isQuotaError(err)) {
+      setGlobalQuotaExceeded(true);
+      return {
+        ok: false,
+        colleaguesCount: cachedColleagues.length,
+        error: 'Quota Firebase dépassé pour aujourd’hui.',
+      };
+    }
+    if (isPermissionError(err)) {
+      return {
+        ok: false,
+        colleaguesCount: cachedColleagues.length,
+        error: 'Accès refusé par les règles Firestore.',
+      };
+    }
+    return {
+      ok: false,
+      colleaguesCount: cachedColleagues.length,
+      error:
+        err instanceof WriteTimeoutError
+          ? 'Le serveur Firestore met trop de temps à répondre (réseau bloqué ou lent).'
+          : 'Impossible de joindre le serveur Firebase pour le moment.',
+    };
+  }
 }
 
 // ============================================================================
@@ -532,25 +750,33 @@ export function subscribeSettings(
 // ============================================================================
 export async function seedInitialDataIfEmpty() {
   try {
-    // If we already know colleagues exist in cache, abort immediately without any query
     if (cachedColleagues.length > 0) {
       return;
     }
 
-    const colleaguesSnap = await getDocs(query(collection(db, COLLEAGUES_COLLECTION), limit(1)));
+    const colleaguesSnap = await withTimeout(
+      getDocs(query(collection(db, COLLEAGUES_COLLECTION), limit(1))),
+      READ_TIMEOUT_MS
+    );
     notifyMetrics(`Vérification collègues pour seed (${colleaguesSnap.size} doc)`);
 
     if (!colleaguesSnap.empty) {
       return;
     }
 
-    const roundsSnap = await getDocs(query(collection(db, ROUNDS_COLLECTION), limit(1)));
+    const roundsSnap = await withTimeout(
+      getDocs(query(collection(db, ROUNDS_COLLECTION), limit(1))),
+      READ_TIMEOUT_MS
+    );
     notifyMetrics(`Vérification tournées pour seed (${roundsSnap.size} doc)`);
 
     if (colleaguesSnap.empty && roundsSnap.empty) {
       console.log('Seeding initial baseline data...');
       await importBaseData(USER_PRESET_DATA, DEFAULT_SETTINGS.pricePerCup);
-      await setDoc(doc(db, SETTINGS_COLLECTION, DEFAULT_SETTINGS_DOC), DEFAULT_SETTINGS, { merge: true });
+      await withTimeout(
+        setDoc(doc(db, SETTINGS_COLLECTION, DEFAULT_SETTINGS_DOC), DEFAULT_SETTINGS, { merge: true }),
+        WRITE_TIMEOUT_MS
+      );
       metrics.writesSent += 1;
     }
   } catch (err) {
@@ -559,7 +785,7 @@ export async function seedInitialDataIfEmpty() {
 }
 
 // ============================================================================
-// 6. COLLEAGUE CRUD OPERATIONS (Tracked)
+// 6. COLLEAGUE CRUD OPERATIONS (Non-blocking with timeout + optimistic cache)
 // ============================================================================
 export async function addColleague(name: string, avatar: string = '☕', color: string = 'bg-indigo-500') {
   const newId = `col_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -572,24 +798,94 @@ export async function addColleague(name: string, avatar: string = '☕', color: 
     createdAt: new Date().toISOString(),
   };
 
-  await setDoc(doc(db, COLLEAGUES_COLLECTION, newId), newColleague);
-  metrics.writesSent += 1;
-  notifyMetrics(`Ajout collègue (${name})`);
+  // Optimistic update so UI reflects immediately even if offline/slow
+  cachedColleagues = [...cachedColleagues, newColleague];
+  notifyColleaguesSubscribers({ fromCache: true, hasPendingWrites: true });
+
+  const writePromise = setDoc(doc(db, COLLEAGUES_COLLECTION, newId), newColleague);
+  try {
+    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    metrics.writesSent += 1;
+    notifyMetrics(`Ajout collègue (${name})`);
+  } catch (err) {
+    if (err instanceof WriteTimeoutError) {
+      notifyMetrics(`Ajout collègue en file d'attente (${name})`);
+      writePromise
+        .then(() => {
+          metrics.writesSent += 1;
+          notifyMetrics(`Ajout collègue synchronisé (${name})`);
+        })
+        .catch((bgErr) => {
+          if (isQuotaError(bgErr)) setGlobalQuotaExceeded(true);
+        });
+      return newId;
+    }
+    if (isQuotaError(err)) setGlobalQuotaExceeded(true);
+    throw err;
+  }
   return newId;
 }
 
 export async function updateColleague(id: string, updates: Partial<Colleague>) {
+  // Optimistic local update
+  cachedColleagues = cachedColleagues.map((c) => (c.id === id ? { ...c, ...updates } : c));
+  notifyColleaguesSubscribers({ fromCache: true, hasPendingWrites: true });
+
   const ref = doc(db, COLLEAGUES_COLLECTION, id);
-  await updateDoc(ref, updates);
-  metrics.writesSent += 1;
-  notifyMetrics(`Mise à jour collègue (${id})`);
+  const writePromise = updateDoc(ref, updates);
+  try {
+    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    metrics.writesSent += 1;
+    notifyMetrics(`Mise à jour collègue (${id})`);
+  } catch (err) {
+    if (err instanceof WriteTimeoutError) {
+      notifyMetrics(`Mise à jour collègue en file d'attente (${id})`);
+      writePromise
+        .then(() => {
+          metrics.writesSent += 1;
+          notifyMetrics(`Mise à jour collègue synchronisée (${id})`);
+        })
+        .catch((bgErr) => {
+          if (isQuotaError(bgErr)) setGlobalQuotaExceeded(true);
+        });
+      return;
+    }
+    if (isQuotaError(err)) {
+      setGlobalQuotaExceeded(true);
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function deleteColleague(id: string) {
+  cachedColleagues = cachedColleagues.filter((c) => c.id !== id);
+  notifyColleaguesSubscribers({ fromCache: true, hasPendingWrites: true });
+
   const ref = doc(db, COLLEAGUES_COLLECTION, id);
-  await deleteDoc(ref);
-  metrics.deletesSent += 1;
-  notifyMetrics(`Suppression collègue (${id})`);
+  const writePromise = deleteDoc(ref);
+  try {
+    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    metrics.deletesSent += 1;
+    notifyMetrics(`Suppression collègue (${id})`);
+  } catch (err) {
+    if (err instanceof WriteTimeoutError) {
+      writePromise
+        .then(() => {
+          metrics.deletesSent += 1;
+          notifyMetrics(`Suppression collègue synchronisée (${id})`);
+        })
+        .catch((bgErr) => {
+          if (isQuotaError(bgErr)) setGlobalQuotaExceeded(true);
+        });
+      return;
+    }
+    if (isQuotaError(err)) {
+      setGlobalQuotaExceeded(true);
+      return;
+    }
+    throw err;
+  }
 }
 
 // ============================================================================
@@ -597,19 +893,23 @@ export async function deleteColleague(id: string) {
 // ============================================================================
 let isSyncInProgress = false;
 
-export async function syncPendingRounds(isManual: boolean = false): Promise<{ synced: number; remaining: number; error?: string }> {
+export async function syncPendingRounds(
+  isManual: boolean = false
+): Promise<{ synced: number; remaining: number; error?: string }> {
   if (isSyncInProgress) {
     return { synced: 0, remaining: getPendingRounds().length };
   }
 
-  // Automatic sync throttle: If not manual, do NOT retry if quota was marked exceeded within the last 4 hours
   if (!isManual && quotaExceededState) {
     const lastTimestamp = localStorage.getItem(QUOTA_TIMESTAMP_KEY);
     if (lastTimestamp) {
       const elapsed = Date.now() - Number(lastTimestamp);
-      // Wait at least 4 hours before auto-trying again in background
       if (elapsed < 4 * 3600 * 1000) {
-        return { synced: 0, remaining: getPendingRounds().length, error: 'Attente réinitialisation quota' };
+        return {
+          synced: 0,
+          remaining: getPendingRounds().length,
+          error: 'Attente réinitialisation quota',
+        };
       }
     }
   }
@@ -630,7 +930,7 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
     const remainingDeletions: string[] = [];
     for (const delId of deletions) {
       try {
-        await deleteDoc(doc(db, ROUNDS_COLLECTION, delId));
+        await withTimeout(deleteDoc(doc(db, ROUNDS_COLLECTION, delId)), WRITE_TIMEOUT_MS);
         metrics.deletesSent += 1;
         notifyMetrics(`Suppression tournée distante (${delId})`);
         syncedCount++;
@@ -639,7 +939,11 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
           setGlobalQuotaExceeded(true);
           savePendingDeletions(deletions.slice(syncedCount));
           notifyRoundSubscribers();
-          return { synced: syncedCount, remaining: pending.length + deletions.length, error: 'Quota toujours actif' };
+          return {
+            synced: syncedCount,
+            remaining: pending.length + deletions.length,
+            error: 'Quota toujours actif',
+          };
         }
         remainingDeletions.push(delId);
       }
@@ -652,7 +956,7 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
       try {
         const payload: Record<string, any> = { ...upData, updatedAt: new Date().toISOString() };
         if (!payload.note) payload.note = deleteField();
-        await updateDoc(doc(db, ROUNDS_COLLECTION, upId), payload);
+        await withTimeout(updateDoc(doc(db, ROUNDS_COLLECTION, upId), payload), WRITE_TIMEOUT_MS);
         metrics.writesSent += 1;
         notifyMetrics(`Mise à jour tournée distante (${upId})`);
         delete remainingUpdates[upId];
@@ -662,7 +966,11 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
           setGlobalQuotaExceeded(true);
           savePendingUpdates(remainingUpdates);
           notifyRoundSubscribers();
-          return { synced: syncedCount, remaining: pending.length + Object.keys(remainingUpdates).length, error: 'Quota toujours actif' };
+          return {
+            synced: syncedCount,
+            remaining: pending.length + Object.keys(remainingUpdates).length,
+            error: 'Quota toujours actif',
+          };
         }
       }
     }
@@ -673,8 +981,9 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
     for (let i = 0; i < pending.length; i++) {
       const r = pending[i];
 
-      // If document already exists in latestFirestoreRounds, skip write to avoid duplicate billing!
-      const alreadyInFirestore = latestFirestoreRounds.some((f) => f.id === r.id);
+      const alreadyInFirestore = latestFirestoreRounds.some(
+        (f) => f.id === r.id && !f.isLocalPending
+      );
       if (alreadyInFirestore) {
         syncedCount++;
         continue;
@@ -695,8 +1004,10 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
           firestorePayload.note = r.note.trim();
         }
 
-        // Idempotent write: setDoc using round.id
-        await setDoc(doc(db, ROUNDS_COLLECTION, r.id), firestorePayload, { merge: true });
+        await withTimeout(
+          setDoc(doc(db, ROUNDS_COLLECTION, r.id), firestorePayload, { merge: true }),
+          WRITE_TIMEOUT_MS
+        );
         metrics.writesSent += 1;
         notifyMetrics(`Synchronisation tournée (${r.id})`);
         syncedCount++;
@@ -706,14 +1017,22 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
           const allRemaining = [...remainingRounds, ...pending.slice(i)];
           savePendingRounds(allRemaining);
           notifyRoundSubscribers();
-          return { synced: syncedCount, remaining: allRemaining.length, error: 'Quota Firestore encore actif' };
+          return {
+            synced: syncedCount,
+            remaining: allRemaining.length,
+            error: 'Quota Firestore encore actif',
+          };
         }
         remainingRounds.push(r);
       }
     }
 
     savePendingRounds(remainingRounds);
-    if (remainingRounds.length === 0 && remainingDeletions.length === 0 && Object.keys(remainingUpdates).length === 0) {
+    if (
+      remainingRounds.length === 0 &&
+      remainingDeletions.length === 0 &&
+      Object.keys(remainingUpdates).length === 0
+    ) {
       setGlobalQuotaExceeded(false);
     }
     notifyRoundSubscribers();
@@ -725,7 +1044,7 @@ export async function syncPendingRounds(isManual: boolean = false): Promise<{ sy
 }
 
 // ============================================================================
-// 8. IDEMPOTENT RECORD COFFEE ROUND
+// 8. IDEMPOTENT & NON-BLOCKING RECORD COFFEE ROUND
 // ============================================================================
 export async function recordCoffeeRound(roundData: {
   id?: string;
@@ -740,8 +1059,8 @@ export async function recordCoffeeRound(roundData: {
 }): Promise<CoffeeRound> {
   const safeDate = roundData.date || new Date().toISOString();
   const createdAt = new Date().toISOString();
-  // Generate deterministic ID upfront to guarantee idempotency and avoid duplicates on retry
-  const targetId = roundData.id || `round_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const targetId =
+    roundData.id || `round_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
   const firestorePayload: Record<string, any> = {
     payerId: roundData.payerId,
@@ -758,28 +1077,31 @@ export async function recordCoffeeRound(roundData: {
     firestorePayload.note = roundData.note.trim();
   }
 
+  const created: CoffeeRound = {
+    id: targetId,
+    payerId: roundData.payerId,
+    payerName: roundData.payerName,
+    cupsPaid: roundData.cupsPaid,
+    totalAmount: roundData.totalAmount,
+    beneficiaryIds: roundData.beneficiaryIds,
+    beneficiaryNames: roundData.beneficiaryNames,
+    date: safeDate,
+    note: roundData.note?.trim(),
+    createdAt,
+    isLocalPending: false,
+  };
+
+  const writePromise = setDoc(doc(db, ROUNDS_COLLECTION, targetId), firestorePayload, {
+    merge: true,
+  });
+
   try {
-    // setDoc with targetId is idempotent: never creates duplicates if retried
-    await setDoc(doc(db, ROUNDS_COLLECTION, targetId), firestorePayload, { merge: true });
+    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
     metrics.writesSent += 1;
     notifyMetrics(`Enregistrement tournée (${targetId})`);
 
     setGlobalQuotaExceeded(false);
-    const created: CoffeeRound = {
-      id: targetId,
-      payerId: roundData.payerId,
-      payerName: roundData.payerName,
-      cupsPaid: roundData.cupsPaid,
-      totalAmount: roundData.totalAmount,
-      beneficiaryIds: roundData.beneficiaryIds,
-      beneficiaryNames: roundData.beneficiaryNames,
-      date: safeDate,
-      note: roundData.note?.trim(),
-      createdAt,
-      isLocalPending: false,
-    };
 
-    // Update memory cache immediately
     const existingIdx = latestFirestoreRounds.findIndex((r) => r.id === targetId);
     if (existingIdx !== -1) {
       latestFirestoreRounds[existingIdx] = created;
@@ -790,22 +1112,20 @@ export async function recordCoffeeRound(roundData: {
 
     return created;
   } catch (err) {
-    console.warn('Enregistrement Firestore différé (quota ou hors-ligne), sauvegarde locale sécurisée:', err);
+    const isTimeout = err instanceof WriteTimeoutError;
+    console.warn(
+      isTimeout
+        ? 'Enregistrement Firestore lent (>4.5s) : validation locale immédiate et finalisation en arrière-plan.'
+        : 'Enregistrement Firestore différé (quota ou hors-ligne), sauvegarde locale sécurisée:',
+      err
+    );
+
     if (isQuotaError(err)) {
       setGlobalQuotaExceeded(true);
     }
 
     const localRound: CoffeeRound = {
-      id: targetId,
-      payerId: roundData.payerId,
-      payerName: roundData.payerName,
-      cupsPaid: roundData.cupsPaid,
-      totalAmount: roundData.totalAmount,
-      beneficiaryIds: roundData.beneficiaryIds,
-      beneficiaryNames: roundData.beneficiaryNames,
-      date: safeDate,
-      note: roundData.note?.trim(),
-      createdAt,
+      ...created,
       isLocalPending: true,
     };
 
@@ -819,12 +1139,39 @@ export async function recordCoffeeRound(roundData: {
     savePendingRounds(pending);
     notifyRoundSubscribers();
 
+    // If it was just a slow server ACK (WriteTimeoutError), Firestore SDK still has the write queued:
+    // clean up pending status automatically once the server ACK finishes, without re-sending!
+    if (isTimeout) {
+      writePromise
+        .then(() => {
+          metrics.writesSent += 1;
+          notifyMetrics(`Tournée confirmée par serveur (${targetId})`);
+          setGlobalQuotaExceeded(false);
+
+          const remainingPending = getPendingRounds().filter((r) => r.id !== targetId);
+          savePendingRounds(remainingPending);
+
+          const idx = latestFirestoreRounds.findIndex((r) => r.id === targetId);
+          if (idx !== -1) {
+            latestFirestoreRounds[idx] = { ...created, isLocalPending: false };
+          } else {
+            latestFirestoreRounds.unshift({ ...created, isLocalPending: false });
+          }
+          notifyRoundSubscribers();
+        })
+        .catch((bgErr) => {
+          if (isQuotaError(bgErr)) {
+            setGlobalQuotaExceeded(true);
+          }
+        });
+    }
+
     return localRound;
   }
 }
 
 // ============================================================================
-// 9. UPDATE & DELETE COFFEE ROUND
+// 9. UPDATE & DELETE COFFEE ROUND (Non-blocking with timeout)
 // ============================================================================
 export async function updateCoffeeRound(
   id: string,
@@ -839,7 +1186,6 @@ export async function updateCoffeeRound(
     note?: string;
   }
 ) {
-  // If it's a locally pending round, update it in local pending queue directly (zero Firestore cost)
   const pending = getPendingRounds();
   const idx = pending.findIndex((r) => r.id === id);
   if (idx !== -1) {
@@ -877,13 +1223,35 @@ export async function updateCoffeeRound(
     updatePayload.note = deleteField();
   }
 
+  // Optimistic local update
+  latestFirestoreRounds = latestFirestoreRounds.map((r) =>
+    r.id === id
+      ? {
+          ...r,
+          payerId: roundData.payerId,
+          payerName: roundData.payerName,
+          cupsPaid: roundData.cupsPaid,
+          totalAmount: roundData.totalAmount,
+          beneficiaryIds: roundData.beneficiaryIds,
+          beneficiaryNames: roundData.beneficiaryNames,
+          date: roundData.date || r.date,
+          note: roundData.note?.trim(),
+        }
+      : r
+  );
+  notifyRoundSubscribers();
+
+  const writePromise = updateDoc(ref, updatePayload);
   try {
-    await updateDoc(ref, updatePayload);
+    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
     metrics.writesSent += 1;
     notifyMetrics(`Modification tournée (${id})`);
   } catch (err) {
+    const isTimeout = err instanceof WriteTimeoutError;
     if (isQuotaError(err)) {
       setGlobalQuotaExceeded(true);
+    }
+    if (isTimeout || isQuotaError(err)) {
       const updates = getPendingUpdates();
       updates[id] = {
         payerId: roundData.payerId,
@@ -897,6 +1265,20 @@ export async function updateCoffeeRound(
       };
       savePendingUpdates(updates);
       notifyRoundSubscribers();
+
+      if (isTimeout) {
+        writePromise
+          .then(() => {
+            metrics.writesSent += 1;
+            const currentUpdates = getPendingUpdates();
+            delete currentUpdates[id];
+            savePendingUpdates(currentUpdates);
+            notifyRoundSubscribers();
+          })
+          .catch((bgErr) => {
+            if (isQuotaError(bgErr)) setGlobalQuotaExceeded(true);
+          });
+      }
       return;
     }
     throw err;
@@ -904,7 +1286,6 @@ export async function updateCoffeeRound(
 }
 
 export async function deleteCoffeeRound(id: string) {
-  // If it's a locally pending round, remove it from local queue directly (zero Firestore cost)
   const pending = getPendingRounds();
   const filtered = pending.filter((r) => r.id !== id);
   if (filtered.length !== pending.length) {
@@ -913,20 +1294,40 @@ export async function deleteCoffeeRound(id: string) {
     return;
   }
 
+  // Optimistically remove from local list
+  latestFirestoreRounds = latestFirestoreRounds.filter((r) => r.id !== id);
+  notifyRoundSubscribers();
+
   const ref = doc(db, ROUNDS_COLLECTION, id);
+  const writePromise = deleteDoc(ref);
   try {
-    await deleteDoc(ref);
+    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
     metrics.deletesSent += 1;
     notifyMetrics(`Suppression tournée (${id})`);
   } catch (err) {
+    const isTimeout = err instanceof WriteTimeoutError;
     if (isQuotaError(err)) {
       setGlobalQuotaExceeded(true);
+    }
+    if (isTimeout || isQuotaError(err)) {
       const deletions = getPendingDeletions();
       if (!deletions.includes(id)) {
         deletions.push(id);
         savePendingDeletions(deletions);
       }
       notifyRoundSubscribers();
+
+      if (isTimeout) {
+        writePromise
+          .then(() => {
+            metrics.deletesSent += 1;
+            const currentDels = getPendingDeletions().filter((d) => d !== id);
+            savePendingDeletions(currentDels);
+          })
+          .catch((bgErr) => {
+            if (isQuotaError(bgErr)) setGlobalQuotaExceeded(true);
+          });
+      }
       return;
     }
     throw err;
@@ -937,14 +1338,40 @@ export async function deleteCoffeeRound(id: string) {
 // 10. SETTINGS, COUNTER RESET & IMPORT
 // ============================================================================
 export async function saveGroupSettings(settings: GroupSettings) {
+  cachedSettings = settings;
+  try {
+    localStorage.setItem('coffeeround_settings_backup', JSON.stringify(settings));
+  } catch {}
+  settingsSubscribers.forEach((cb) => cb(settings, { fromCache: true, hasPendingWrites: true }));
+
   const settingsRef = doc(db, SETTINGS_COLLECTION, DEFAULT_SETTINGS_DOC);
-  await setDoc(settingsRef, settings, { merge: true });
-  metrics.writesSent += 1;
-  notifyMetrics('Enregistrement réglages');
+  const writePromise = setDoc(settingsRef, settings, { merge: true });
+  try {
+    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    metrics.writesSent += 1;
+    notifyMetrics('Enregistrement réglages');
+  } catch (err) {
+    if (err instanceof WriteTimeoutError) {
+      writePromise
+        .then(() => {
+          metrics.writesSent += 1;
+          notifyMetrics('Réglages synchronisés');
+        })
+        .catch((bgErr) => {
+          if (isQuotaError(bgErr)) setGlobalQuotaExceeded(true);
+        });
+      return;
+    }
+    if (isQuotaError(err)) {
+      setGlobalQuotaExceeded(true);
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function resetAllRounds() {
-  const snapshot = await getDocs(collection(db, ROUNDS_COLLECTION));
+  const snapshot = await withTimeout(getDocs(collection(db, ROUNDS_COLLECTION)), READ_TIMEOUT_MS);
   notifyMetrics(`Lecture pour purge (${snapshot.size} docs)`);
   if (snapshot.empty) return;
 
@@ -954,7 +1381,7 @@ export async function resetAllRounds() {
     const chunk = docs.slice(i, i + chunkSize);
     const batch = writeBatch(db);
     chunk.forEach((d) => batch.delete(d.ref));
-    await batch.commit();
+    await withTimeout(batch.commit(), WRITE_TIMEOUT_MS * 2);
     metrics.deletesSent += chunk.length;
   }
   notifyMetrics(`Remise à zéro de l'historique (${docs.length} supprimés)`);
@@ -1003,7 +1430,10 @@ export async function importBaseData(
   colleaguesData: { name: string; avatar?: string; cupsPaid: number; cupsConsumed: number }[],
   pricePerCup: number = 1.20
 ) {
-  const existingColleaguesSnap = await getDocs(collection(db, COLLEAGUES_COLLECTION));
+  const existingColleaguesSnap = await withTimeout(
+    getDocs(collection(db, COLLEAGUES_COLLECTION)),
+    READ_TIMEOUT_MS
+  );
   notifyMetrics(`Lecture collègues pour import (${existingColleaguesSnap.size} docs)`);
 
   const existingColleagues = existingColleaguesSnap.docs.map((d) => ({
@@ -1018,24 +1448,30 @@ export async function importBaseData(
   for (const item of colleaguesData) {
     if (!item.name.trim()) continue;
 
-    let colleague = existingColleagues.find(
+    const colleague = existingColleagues.find(
       (c) => c.name.toLowerCase() === item.name.trim().toLowerCase()
     );
     let colleagueId = colleague?.id;
 
     if (!colleagueId) {
       const generatedId = `col_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      await setDoc(doc(db, COLLEAGUES_COLLECTION, generatedId), {
-        name: item.name.trim(),
-        avatar: item.avatar || '☕',
-        status: 'active',
-        createdAt: new Date().toISOString(),
-      });
+      await withTimeout(
+        setDoc(doc(db, COLLEAGUES_COLLECTION, generatedId), {
+          name: item.name.trim(),
+          avatar: item.avatar || '☕',
+          status: 'active',
+          createdAt: new Date().toISOString(),
+        }),
+        WRITE_TIMEOUT_MS
+      );
       metrics.writesSent += 1;
       colleagueId = generatedId;
     } else {
       if (item.avatar) {
-        await updateDoc(doc(db, COLLEAGUES_COLLECTION, colleagueId), { avatar: item.avatar });
+        await withTimeout(
+          updateDoc(doc(db, COLLEAGUES_COLLECTION, colleagueId), { avatar: item.avatar }),
+          WRITE_TIMEOUT_MS
+        );
         metrics.writesSent += 1;
       }
     }
@@ -1050,7 +1486,7 @@ export async function importBaseData(
   const validNames = colleaguesData.map((c) => c.name.trim().toLowerCase());
   for (const ex of existingColleagues) {
     if (!validNames.includes(ex.name.toLowerCase())) {
-      await deleteDoc(doc(db, COLLEAGUES_COLLECTION, ex.id));
+      await withTimeout(deleteDoc(doc(db, COLLEAGUES_COLLECTION, ex.id)), WRITE_TIMEOUT_MS);
       metrics.deletesSent += 1;
     }
   }
@@ -1080,17 +1516,20 @@ export async function importBaseData(
     const beneNames = pulledBeneficiaries.map((b) => b.name);
     const roundId = `init_${colInfo.id}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
-    await setDoc(doc(db, ROUNDS_COLLECTION, roundId), {
-      payerId: colInfo.id,
-      payerName: colInfo.name,
-      cupsPaid: paidCount,
-      totalAmount: paidCount * pricePerCup,
-      beneficiaryIds: beneIds,
-      beneficiaryNames: beneNames,
-      date: new Date().toISOString(),
-      note: 'Saisie initiale (Solde de départ)',
-      createdAt: new Date().toISOString(),
-    });
+    await withTimeout(
+      setDoc(doc(db, ROUNDS_COLLECTION, roundId), {
+        payerId: colInfo.id,
+        payerName: colInfo.name,
+        cupsPaid: paidCount,
+        totalAmount: paidCount * pricePerCup,
+        beneficiaryIds: beneIds,
+        beneficiaryNames: beneNames,
+        date: new Date().toISOString(),
+        note: 'Saisie initiale (Solde de départ)',
+        createdAt: new Date().toISOString(),
+      }),
+      WRITE_TIMEOUT_MS
+    );
     metrics.writesSent += 1;
   }
 
@@ -1100,17 +1539,20 @@ export async function importBaseData(
     const firstBene = consumerPool[0];
     const roundId = `init_cons_${firstBene.id}_${Date.now()}`;
 
-    await setDoc(doc(db, ROUNDS_COLLECTION, roundId), {
-      payerId: firstBene.id,
-      payerName: firstBene.name,
-      cupsPaid: 0,
-      totalAmount: 0,
-      beneficiaryIds: beneIds,
-      beneficiaryNames: beneNames,
-      date: new Date().toISOString(),
-      note: 'Saisie initiale (Consommations)',
-      createdAt: new Date().toISOString(),
-    });
+    await withTimeout(
+      setDoc(doc(db, ROUNDS_COLLECTION, roundId), {
+        payerId: firstBene.id,
+        payerName: firstBene.name,
+        cupsPaid: 0,
+        totalAmount: 0,
+        beneficiaryIds: beneIds,
+        beneficiaryNames: beneNames,
+        date: new Date().toISOString(),
+        note: 'Saisie initiale (Consommations)',
+        createdAt: new Date().toISOString(),
+      }),
+      WRITE_TIMEOUT_MS
+    );
     metrics.writesSent += 1;
   }
 

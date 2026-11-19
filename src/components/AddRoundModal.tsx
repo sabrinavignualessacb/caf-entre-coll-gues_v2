@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, Coffee, Users, Minus, Plus, Sparkles, Check, Calendar, FileText, UserCheck, Trash2, Pencil, History, AlertCircle } from 'lucide-react';
 import { Colleague, GroupSettings, CoffeeRound } from '../types';
 import { recordCoffeeRound, updateCoffeeRound, deleteCoffeeRound } from '../services/coffeeService';
@@ -34,70 +34,79 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
   const [dateStr, setDateStr] = useState('');
   const [note, setNote] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const initializedForOpenRef = useRef(false);
 
-  // Initialize form state
+  // Initialize form state only once when modal opens (prevents background snapshots from resetting user edits)
   useEffect(() => {
-    if (isOpen) {
-      if (roundToEdit) {
-        // Edit mode
-        setPayerId(roundToEdit.payerId);
-        setCupsPaid(roundToEdit.cupsPaid);
-        const parsedDate = new Date(roundToEdit.date);
-        if (!isNaN(parsedDate.getTime())) {
-          const y = parsedDate.getFullYear();
-          const m = String(parsedDate.getMonth() + 1).padStart(2, '0');
-          const d = String(parsedDate.getDate()).padStart(2, '0');
-          setDateStr(`${y}-${m}-${d}`);
-        } else {
-          const now = new Date();
-          const y = now.getFullYear();
-          const m = String(now.getMonth() + 1).padStart(2, '0');
-          const d = String(now.getDate()).padStart(2, '0');
-          setDateStr(`${y}-${m}-${d}`);
-        }
-        setNote(roundToEdit.note || '');
+    if (!isOpen) {
+      initializedForOpenRef.current = false;
+      setIsSubmitting(false);
+      return;
+    }
 
-        const counts: Record<string, number> = {};
-        (roundToEdit.beneficiaryIds || []).forEach((id) => {
-          counts[id] = (counts[id] || 0) + 1;
-        });
-        setBeneficiaryQuantities(counts);
+    if (initializedForOpenRef.current && colleagues.length > 0) {
+      return;
+    }
+
+    if (colleagues.length > 0) {
+      initializedForOpenRef.current = true;
+    }
+
+    if (roundToEdit) {
+      setPayerId(roundToEdit.payerId);
+      setCupsPaid(roundToEdit.cupsPaid);
+      const parsedDate = new Date(roundToEdit.date);
+      if (!isNaN(parsedDate.getTime())) {
+        const y = parsedDate.getFullYear();
+        const m = String(parsedDate.getMonth() + 1).padStart(2, '0');
+        const d = String(parsedDate.getDate()).padStart(2, '0');
+        setDateStr(`${y}-${m}-${d}`);
       } else {
-        // Creation mode
-        const initialDate = defaultDate || getLocalDateStr();
-        setDateStr(initialDate);
-
-        // Select active colleagues (not on holiday on the selected date) by default with quantity = 1
-        const initialQuantities: Record<string, number> = {};
-        colleagues.forEach((c) => {
-          if (!isColleagueOnHoliday(c, initialDate)) {
-            initialQuantities[c.id] = 1;
-          }
-        });
-        setBeneficiaryQuantities(initialQuantities);
-
-        const activeIds = Object.keys(initialQuantities);
-
-        // Set payer (prefer active non-guests)
-        const nonGuestActive = colleagues.filter(
-          (c) => !isColleagueOnHoliday(c, initialDate) && !c.name.toLowerCase().includes('invit') && !c.name.toLowerCase().includes('guest')
-        );
-
-        if (defaultPayerId && colleagues.some((c) => c.id === defaultPayerId)) {
-          setPayerId(defaultPayerId);
-        } else if (nonGuestActive.length > 0) {
-          setPayerId(nonGuestActive[0].id);
-        } else if (activeIds.length > 0) {
-          setPayerId(activeIds[0]);
-        } else if (colleagues.length > 0) {
-          setPayerId(colleagues[0].id);
-        }
-
-        // Default cups = total initial cups
-        const totalCups = Object.keys(initialQuantities).reduce((sum, id) => sum + (initialQuantities[id] || 0), 0);
-        setCupsPaid(totalCups || 1);
-        setNote('');
+        setDateStr(getLocalDateStr());
       }
+      setNote(roundToEdit.note || '');
+
+      const counts: Record<string, number> = {};
+      (roundToEdit.beneficiaryIds || []).forEach((id) => {
+        counts[id] = (counts[id] || 0) + 1;
+      });
+      setBeneficiaryQuantities(counts);
+    } else {
+      const initialDate = defaultDate || getLocalDateStr();
+      setDateStr(initialDate);
+
+      const initialQuantities: Record<string, number> = {};
+      colleagues.forEach((c) => {
+        if (!isColleagueOnHoliday(c, initialDate)) {
+          initialQuantities[c.id] = 1;
+        }
+      });
+      setBeneficiaryQuantities(initialQuantities);
+
+      const activeIds = Object.keys(initialQuantities);
+      const nonGuestActive = colleagues.filter(
+        (c) =>
+          !isColleagueOnHoliday(c, initialDate) &&
+          !c.name.toLowerCase().includes('invit') &&
+          !c.name.toLowerCase().includes('guest')
+      );
+
+      if (defaultPayerId && colleagues.some((c) => c.id === defaultPayerId)) {
+        setPayerId(defaultPayerId);
+      } else if (nonGuestActive.length > 0) {
+        setPayerId(nonGuestActive[0].id);
+      } else if (activeIds.length > 0) {
+        setPayerId(activeIds[0]);
+      } else if (colleagues.length > 0) {
+        setPayerId(colleagues[0].id);
+      }
+
+      const totalCups = Object.keys(initialQuantities).reduce(
+        (sum, id) => sum + (initialQuantities[id] || 0),
+        0
+      );
+      setCupsPaid(totalCups || 1);
+      setNote('');
     }
   }, [isOpen, colleagues, defaultPayerId, defaultDate, roundToEdit]);
 
@@ -159,6 +168,7 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
 
     // Expand beneficiaryQuantities into full arrays
     const beneficiaryIds: string[] = [];
@@ -182,7 +192,6 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
 
     setIsSubmitting(true);
     try {
-
       const payload: {
         payerId: string;
         payerName: string;
@@ -215,7 +224,7 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
         const saved = await recordCoffeeRound(payload);
         if (onSuccess) {
           if (saved?.isLocalPending) {
-            onSuccess(`☕ Tournée enregistrée avec succès sur votre appareil ! (En attente de synchronisation Firebase - quota du jour).`);
+            onSuccess(`☕ Tournée de ${payerColleague?.name || 'café'} enregistrée ! Synchronisation Firebase en cours...`);
           } else {
             onSuccess(`La tournée de ${payerColleague?.name || 'café'} a bien été enregistrée !`);
           }
