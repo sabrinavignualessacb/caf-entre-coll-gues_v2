@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { CoffeeRound, GroupSettings } from '../types';
-import { deleteCoffeeRound, syncPendingRounds } from '../services/coffeeService';
+import { deleteCoffeeRound, syncPendingRounds, subscribeQuotaState } from '../services/coffeeService';
 import { UserAvatar } from './UserAvatar';
 import { WeeklyCalendar } from './WeeklyCalendar';
 import { History, Trash2, Calendar, Users, FileText, Search, Pencil, Coffee, Filter, X, CloudOff, RefreshCw } from 'lucide-react';
@@ -28,6 +28,11 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
   const [internalSelectedDateStr, setInternalSelectedDateStr] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState<string | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    return subscribeQuotaState((exceeded) => setQuotaExceeded(exceeded));
+  }, []);
 
   const pendingCount = rounds.filter((r) => r.isLocalPending).length;
 
@@ -37,12 +42,16 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
     try {
       const res = await syncPendingRounds(true);
       if (res.remaining > 0) {
-        setSyncStatus(`Le quota gratuit Firestore d'aujourd'hui est encore actif. Vos tournées restent protégées sur votre appareil et seront synchronisées automatiquement.`);
+        if (res.quotaActive) {
+          setSyncStatus(`Le quota gratuit Firestore d'aujourd'hui est encore actif. Vos tournées restent protégées sur votre appareil et seront synchronisées automatiquement.`);
+        } else {
+          setSyncStatus(`Connexion réseau lente ou indisponible. Vos tournées restent sauvegardées sur votre appareil et seront envoyées dès le retour du réseau.`);
+        }
       } else {
         setSyncStatus('Toutes vos tournées locales ont bien été synchronisées avec Firebase !');
       }
     } catch {
-      setSyncStatus('Synchronisation en attente (quota toujours actif).');
+      setSyncStatus('Synchronisation impossible pour le moment (vérifiez votre connexion).');
     } finally {
       setIsSyncing(false);
     }
@@ -181,27 +190,60 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
 
         {/* Pending Local Rounds Sync Bar */}
         {pendingCount > 0 && (
-          <div className="bg-amber-50 border border-amber-300 rounded-xl p-2.5 text-xs text-amber-950 space-y-1.5">
+          <div
+            className={`rounded-xl p-2.5 text-xs space-y-1.5 border ${
+              quotaExceeded
+                ? 'bg-amber-50 border-amber-300 text-amber-950'
+                : 'bg-sky-50 border-sky-200 text-sky-950'
+            }`}
+          >
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-bold text-amber-900">
-                <CloudOff className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>{pendingCount} tournée{pendingCount > 1 ? 's' : ''} enregistrée{pendingCount > 1 ? 's' : ''} en local</span>
+              <div
+                className={`flex items-center gap-1.5 font-bold ${
+                  quotaExceeded ? 'text-amber-900' : 'text-sky-900'
+                }`}
+              >
+                <CloudOff
+                  className={`w-4 h-4 shrink-0 ${
+                    quotaExceeded ? 'text-amber-600' : 'text-sky-600'
+                  }`}
+                />
+                <span>
+                  {pendingCount} tournée{pendingCount > 1 ? 's' : ''} enregistrée
+                  {pendingCount > 1 ? 's' : ''} en local
+                </span>
               </div>
               <button
                 type="button"
                 onClick={handleManualSync}
                 disabled={isSyncing}
-                className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold rounded-lg transition-all flex items-center gap-1 shrink-0 disabled:opacity-50 text-[11px]"
+                className={`px-2.5 py-1 active:scale-95 text-white font-bold rounded-lg transition-all flex items-center gap-1 shrink-0 disabled:opacity-50 text-[11px] ${
+                  quotaExceeded
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-sky-600 hover:bg-sky-700'
+                }`}
               >
                 <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
                 <span>{isSyncing ? 'Sync...' : 'Synchroniser'}</span>
               </button>
             </div>
-            <p className="text-[11px] text-amber-800 leading-snug">
-              Vos tournées sont sécurisées sur votre appareil. Elles s'envoient automatiquement vers Firebase dès la réinitialisation quotidienne du quota (09h00 du matin).
+            <p
+              className={`text-[11px] leading-snug ${
+                quotaExceeded ? 'text-amber-800' : 'text-sky-800'
+              }`}
+            >
+              {quotaExceeded
+                ? "Vos tournées sont sécurisées sur votre appareil. Elles s'envoient automatiquement vers Firebase dès la réinitialisation quotidienne du quota (09h00 du matin)."
+                : "Vos tournées sont sécurisées sur votre appareil et seront envoyées automatiquement vers Firebase dès que le réseau répond."}
             </p>
             {syncStatus && (
-              <p className="text-[11px] font-semibold text-amber-950 bg-amber-100 p-1.5 rounded-lg border border-amber-200">
+              <p
+                className={`text-[11px] font-semibold p-1.5 rounded-lg border ${
+                  quotaExceeded
+                    ? 'text-amber-950 bg-amber-100 border-amber-200'
+                    : 'text-sky-950 bg-sky-100 border-sky-200'
+                }`}
+              >
                 {syncStatus}
               </p>
             )}

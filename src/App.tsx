@@ -16,6 +16,7 @@ import {
   FirebaseMetrics,
   forceFetchFromServer,
   isQuotaError,
+  isGlobalQuotaExceeded,
 } from './services/coffeeService';
 import { isPersistentCacheConfigured, testConnection, MEMORY_FALLBACK_FLAG } from './lib/firebase';
 import { Colleague, CoffeeRound, GroupSettings, ColleagueBalance } from './types';
@@ -101,13 +102,17 @@ export default function App() {
     try {
       const res = await syncPendingRounds(true);
       if (res.remaining > 0) {
-        setManualSyncMsg('Le quota Firebase d\'aujourd\'hui est encore actif. Vos tournées restent protégées sur cet appareil et seront synchronisées automatiquement dès demain matin.');
+        if (res.quotaActive) {
+          setManualSyncMsg('Le quota Firebase d\'aujourd\'hui est encore actif. Vos tournées restent protégées sur cet appareil et seront synchronisées automatiquement dès demain matin.');
+        } else {
+          setManualSyncMsg('Connexion Firebase lente ou hors-ligne. Vos tournées restent sécurisées sur cet appareil et se synchroniseront dès le retour du réseau.');
+        }
       } else {
         setManualSyncMsg('Toutes vos tournées locales ont bien été synchronisées avec Firebase !');
         showToast('Synchronisation Firebase réussie !');
       }
     } catch {
-      setManualSyncMsg('Synchronisation en attente (quota Firebase toujours actif).');
+      setManualSyncMsg('Synchronisation impossible pour le moment (vérifiez votre connexion).');
     } finally {
       setIsManualSyncing(false);
     }
@@ -154,8 +159,10 @@ export default function App() {
       setMetrics(m);
     });
 
-    // Attempt automatic sync only if quota isn't currently blocked
-    syncPendingRounds(false).catch(() => {});
+    // Delay automatic pending-queue sync slightly so live/cached snapshots can prune already-saved items with 0 writes
+    const autoSyncTimer = setTimeout(() => {
+      syncPendingRounds(false).catch(() => {});
+    }, 1500);
 
     // Real-time subscriptions with cache
     const handleSubscriptionError = (err: unknown) => {
@@ -201,9 +208,13 @@ export default function App() {
       }
     }, handleSubscriptionError);
 
-    // Fresh-device watchdog: if 6s pass with 0 colleagues and no server snapshot yet, trigger one-shot direct server fetch
+    // Fresh-device watchdog: if 9s pass with 0 colleagues and no server snapshot yet, trigger one-shot direct server fetch
     const watchdogTimer = setTimeout(() => {
-      if (!hasConfirmedServerColleagues) {
+      if (
+        !hasConfirmedServerColleagues &&
+        !isGlobalQuotaExceeded() &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
         forceFetchFromServer().then((res) => {
           setIsSyncing(false);
           if (!res.ok) {
@@ -212,10 +223,13 @@ export default function App() {
             setConnectionError(null);
           }
         });
+      } else {
+        setIsSyncing(false);
       }
-    }, 6000);
+    }, 9000);
 
     return () => {
+      clearTimeout(autoSyncTimer);
       clearTimeout(watchdogTimer);
       unsubQuota();
       unsubPending();
@@ -331,8 +345,8 @@ export default function App() {
 
       {/* Main Container */}
       <main className="max-w-xl mx-auto px-2.5 sm:px-4 pt-2.5 sm:pt-4 space-y-2.5 sm:space-y-4">
-        {/* Quota Exceeded / Local Offline Mode Banner */}
-        {(quotaExceeded || pendingCount > 0) && (
+        {/* Real Firebase Quota Exceeded Banner (only when Firestore actually reports quota exhaustion) */}
+        {quotaExceeded && (
           <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-3.5 sm:p-4 text-amber-950 shadow-sm animate-in fade-in slide-in-from-top-2 duration-300 space-y-2.5">
             <div className="flex items-start gap-3">
               <div className="p-2 bg-amber-200/80 rounded-xl text-amber-800 shrink-0 mt-0.5">
@@ -351,7 +365,7 @@ export default function App() {
                   <strong className="text-emerald-800 font-semibold">Vos tournées restent 100% enregistrées !</strong> L'application continue de fonctionner normalement en sauvegardant immédiatement vos tournées sur cet appareil.
                 </p>
                 <p className="text-slate-600 text-xs leading-relaxed">
-                  Le plan gratuit Firebase Spark limite les écritures quotidiennes. Le quota se réinitialise chaque jour à minuit heure Pacifique (<strong>09h00 du matin, heure de Paris</strong>). Dès la réinitialisation, vos tournées locales seront synchronisées automatiquement avec Firebase.
+                  Le plan gratuit Firebase Spark limite les opérations quotidiennes. Le quota se réinitialise chaque jour à minuit heure Pacifique (<strong>09h00 du matin, heure de Paris</strong>). Dès la réinitialisation, vos tournées locales seront synchronisées automatiquement avec Firebase.
                 </p>
 
                 <div className="pt-1 flex items-center gap-2 flex-wrap">
@@ -389,6 +403,43 @@ export default function App() {
 
                 {manualSyncMsg && (
                   <div className="p-2 bg-amber-100 rounded-xl text-xs font-semibold text-amber-900 border border-amber-200">
+                    {manualSyncMsg}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Network / Offline Pending Sync Banner (shown ONLY when pendingCount > 0 without any quota error) */}
+        {!quotaExceeded && pendingCount > 0 && (
+          <div className="bg-sky-50 border border-sky-200 rounded-2xl p-3 text-sky-950 shadow-xs animate-in fade-in slide-in-from-top-2 duration-200">
+            <div className="flex items-start gap-2.5">
+              <div className="p-1.5 bg-sky-100 rounded-xl text-sky-700 shrink-0 mt-0.5">
+                <CloudOff className="w-4 h-4" />
+              </div>
+              <div className="space-y-1.5 flex-1 text-xs">
+                <div className="font-bold text-slate-900 flex items-center justify-between flex-wrap gap-1">
+                  <span>
+                    {pendingCount} tournée{pendingCount > 1 ? 's' : ''} en attente d'envoi réseau
+                  </span>
+                </div>
+                <p className="text-slate-700 leading-relaxed text-[11px]">
+                  Sauvegardée{pendingCount > 1 ? 's' : ''} sur cet appareil (réseau lent ou hors-ligne). L'envoi vers l'équipe se fait automatiquement dès que la connexion répond.
+                </p>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleManualSyncAll}
+                    disabled={isManualSyncing}
+                    className="px-3 py-1 bg-sky-600 hover:bg-sky-700 text-white font-bold rounded-xl text-[11px] flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50 shadow-xs cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isManualSyncing ? 'animate-spin' : ''}`} />
+                    <span>{isManualSyncing ? 'Synchronisation...' : 'Synchroniser maintenant'}</span>
+                  </button>
+                </div>
+                {manualSyncMsg && (
+                  <div className="p-2 bg-sky-100/80 rounded-xl text-[11px] font-semibold text-sky-900 border border-sky-200">
                     {manualSyncMsg}
                   </div>
                 )}

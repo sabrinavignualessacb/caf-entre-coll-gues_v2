@@ -22,8 +22,16 @@ const ROUNDS_COLLECTION = 'coffee_rounds';
 const SETTINGS_COLLECTION = 'group_settings';
 const DEFAULT_SETTINGS_DOC = 'main';
 
-const WRITE_TIMEOUT_MS = 4500;
+const WRITE_TIMEOUT_MS = 7000;
+const OFFLINE_WRITE_TIMEOUT_MS = 800;
 const READ_TIMEOUT_MS = 8000;
+
+function getEffectiveWriteTimeoutMs(): number {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return OFFLINE_WRITE_TIMEOUT_MS;
+  }
+  return WRITE_TIMEOUT_MS;
+}
 
 // ============================================================================
 // 0. STRUCTURED FIRESTORE ERROR HANDLER
@@ -128,6 +136,20 @@ const PENDING_DELETIONS_KEY = 'coffeeround_pending_deletions';
 const PENDING_UPDATES_KEY = 'coffeeround_pending_updates';
 const QUOTA_EXCEEDED_KEY = 'coffeeround_quota_exceeded';
 const QUOTA_TIMESTAMP_KEY = 'coffeeround_quota_timestamp';
+const QUOTA_DATE_KEY = 'coffeeround_quota_date';
+
+function getCurrentPacificDateKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
 
 // ============================================================================
 // 1. IN-MEMORY & CROSS-TAB DIAGNOSTIC INSTRUMENTATION
@@ -221,36 +243,72 @@ export function resetFirebaseMetrics() {
 // ============================================================================
 export function isQuotaError(err: unknown): boolean {
   if (!err) return false;
-  const str = String(err);
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const str = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+
+  // Ignore browser localStorage / IndexedDB storage quota exceptions
+  if (
+    (str.includes('QuotaExceededError') || str.includes('exceeded the quota')) &&
+    !code.includes('resource-exhausted') &&
+    !str.includes('Firestore')
+  ) {
+    return false;
+  }
+
   return (
+    code === 'resource-exhausted' ||
     str.includes('resource-exhausted') ||
     str.includes('RESOURCE_EXHAUSTED') ||
     str.includes('Quota limit exceeded') ||
     str.includes('Quota exceeded') ||
-    str.includes('quota') ||
     str.includes('Free daily write units') ||
-    str.includes('Free daily read units')
+    str.includes('Free daily read units') ||
+    str.includes('Free daily real-time') ||
+    str.includes('free tier database')
   );
 }
 
 let quotaExceededState = false;
 try {
-  quotaExceededState = localStorage.getItem(QUOTA_EXCEEDED_KEY) === 'true';
+  const savedFlag = localStorage.getItem(QUOTA_EXCEEDED_KEY) === 'true';
+  const savedDate = localStorage.getItem(QUOTA_DATE_KEY);
+  const todayPacific = getCurrentPacificDateKey();
+  if (savedFlag && savedDate === todayPacific) {
+    quotaExceededState = true;
+  } else if (savedFlag) {
+    // Auto-expire previous Pacific day's quota flag after midnight Pacific reset
+    localStorage.removeItem(QUOTA_EXCEEDED_KEY);
+    localStorage.removeItem(QUOTA_TIMESTAMP_KEY);
+    localStorage.removeItem(QUOTA_DATE_KEY);
+  }
 } catch {}
 
 const quotaListeners = new Set<(exceeded: boolean) => void>();
 
+export function isGlobalQuotaExceeded(): boolean {
+  return quotaExceededState;
+}
+
 export function setGlobalQuotaExceeded(exceeded: boolean) {
+  const changed = quotaExceededState !== exceeded;
   quotaExceededState = exceeded;
   try {
-    localStorage.setItem(QUOTA_EXCEEDED_KEY, exceeded ? 'true' : 'false');
     if (exceeded) {
+      localStorage.setItem(QUOTA_EXCEEDED_KEY, 'true');
       localStorage.setItem(QUOTA_TIMESTAMP_KEY, String(Date.now()));
+      localStorage.setItem(QUOTA_DATE_KEY, getCurrentPacificDateKey());
     } else {
+      localStorage.removeItem(QUOTA_EXCEEDED_KEY);
       localStorage.removeItem(QUOTA_TIMESTAMP_KEY);
+      localStorage.removeItem(QUOTA_DATE_KEY);
     }
   } catch {}
-  quotaListeners.forEach((fn) => fn(exceeded));
+  if (changed) {
+    quotaListeners.forEach((fn) => fn(exceeded));
+  }
 }
 
 export function subscribeQuotaState(callback: (exceeded: boolean) => void) {
@@ -540,6 +598,9 @@ export function subscribeCoffeeRounds(
             notifyMetrics(`Cache local Tournées (${snapshot.size} docs)`);
           }
         } else {
+          if (quotaExceededState) {
+            setGlobalQuotaExceeded(false);
+          }
           const deltaCount = snapshot.docChanges().length;
           if (deltaCount > 0) {
             metrics.liveUpdatesReceived += deltaCount;
@@ -553,6 +614,15 @@ export function subscribeCoffeeRounds(
           id: d.id,
           ...(d.data() as Omit<CoffeeRound, 'id'>),
         }));
+
+        if (!isFromCache && fetched.length > 0) {
+          const serverIds = new Set(fetched.map((r) => r.id));
+          const currentPending = getPendingRounds();
+          const remainingPending = currentPending.filter((p) => !serverIds.has(p.id));
+          if (remainingPending.length !== currentPending.length) {
+            savePendingRounds(remainingPending);
+          }
+        }
 
         if (!(isFromCache && fetched.length === 0 && latestFirestoreRounds.length > 0)) {
           latestFirestoreRounds = fetched;
@@ -630,6 +700,9 @@ export function subscribeSettings(
             notifyMetrics(`Cache Paramètres (${count} doc)`);
           }
         } else {
+          if (quotaExceededState) {
+            setGlobalQuotaExceeded(false);
+          }
           metrics.liveUpdatesReceived += 1;
           notifyMetrics('Direct Paramètres actualisé');
         }
@@ -804,8 +877,9 @@ export async function addColleague(name: string, avatar: string = '☕', color: 
 
   const writePromise = setDoc(doc(db, COLLEAGUES_COLLECTION, newId), newColleague);
   try {
-    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    await withTimeout(writePromise, getEffectiveWriteTimeoutMs());
     metrics.writesSent += 1;
+    if (quotaExceededState) setGlobalQuotaExceeded(false);
     notifyMetrics(`Ajout collègue (${name})`);
   } catch (err) {
     if (err instanceof WriteTimeoutError) {
@@ -813,6 +887,7 @@ export async function addColleague(name: string, avatar: string = '☕', color: 
       writePromise
         .then(() => {
           metrics.writesSent += 1;
+          if (quotaExceededState) setGlobalQuotaExceeded(false);
           notifyMetrics(`Ajout collègue synchronisé (${name})`);
         })
         .catch((bgErr) => {
@@ -834,8 +909,9 @@ export async function updateColleague(id: string, updates: Partial<Colleague>) {
   const ref = doc(db, COLLEAGUES_COLLECTION, id);
   const writePromise = updateDoc(ref, updates);
   try {
-    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    await withTimeout(writePromise, getEffectiveWriteTimeoutMs());
     metrics.writesSent += 1;
+    if (quotaExceededState) setGlobalQuotaExceeded(false);
     notifyMetrics(`Mise à jour collègue (${id})`);
   } catch (err) {
     if (err instanceof WriteTimeoutError) {
@@ -843,6 +919,7 @@ export async function updateColleague(id: string, updates: Partial<Colleague>) {
       writePromise
         .then(() => {
           metrics.writesSent += 1;
+          if (quotaExceededState) setGlobalQuotaExceeded(false);
           notifyMetrics(`Mise à jour collègue synchronisée (${id})`);
         })
         .catch((bgErr) => {
@@ -865,14 +942,16 @@ export async function deleteColleague(id: string) {
   const ref = doc(db, COLLEAGUES_COLLECTION, id);
   const writePromise = deleteDoc(ref);
   try {
-    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    await withTimeout(writePromise, getEffectiveWriteTimeoutMs());
     metrics.deletesSent += 1;
+    if (quotaExceededState) setGlobalQuotaExceeded(false);
     notifyMetrics(`Suppression collègue (${id})`);
   } catch (err) {
     if (err instanceof WriteTimeoutError) {
       writePromise
         .then(() => {
           metrics.deletesSent += 1;
+          if (quotaExceededState) setGlobalQuotaExceeded(false);
           notifyMetrics(`Suppression collègue synchronisée (${id})`);
         })
         .catch((bgErr) => {
@@ -895,22 +974,22 @@ let isSyncInProgress = false;
 
 export async function syncPendingRounds(
   isManual: boolean = false
-): Promise<{ synced: number; remaining: number; error?: string }> {
+): Promise<{ synced: number; remaining: number; quotaActive?: boolean; error?: string }> {
   if (isSyncInProgress) {
-    return { synced: 0, remaining: getPendingRounds().length };
+    return { synced: 0, remaining: getPendingRounds().length, quotaActive: quotaExceededState };
   }
 
-  if (!isManual && quotaExceededState) {
-    const lastTimestamp = localStorage.getItem(QUOTA_TIMESTAMP_KEY);
-    if (lastTimestamp) {
-      const elapsed = Date.now() - Number(lastTimestamp);
-      if (elapsed < 4 * 3600 * 1000) {
-        return {
-          synced: 0,
-          remaining: getPendingRounds().length,
-          error: 'Attente réinitialisation quota',
-        };
-      }
+  if (quotaExceededState) {
+    const savedDate = localStorage.getItem(QUOTA_DATE_KEY);
+    if (savedDate && savedDate !== getCurrentPacificDateKey()) {
+      setGlobalQuotaExceeded(false);
+    } else if (!isManual) {
+      return {
+        synced: 0,
+        remaining: getPendingRounds().length,
+        quotaActive: true,
+        error: 'Attente réinitialisation quota',
+      };
     }
   }
 
@@ -919,7 +998,7 @@ export async function syncPendingRounds(
   const updates = getPendingUpdates();
 
   if (pending.length === 0 && deletions.length === 0 && Object.keys(updates).length === 0) {
-    return { synced: 0, remaining: 0 };
+    return { synced: 0, remaining: 0, quotaActive: false };
   }
 
   isSyncInProgress = true;
@@ -928,20 +1007,22 @@ export async function syncPendingRounds(
   try {
     // 1. Process deletions
     const remainingDeletions: string[] = [];
-    for (const delId of deletions) {
+    for (let dIdx = 0; dIdx < deletions.length; dIdx++) {
+      const delId = deletions[dIdx];
       try {
-        await withTimeout(deleteDoc(doc(db, ROUNDS_COLLECTION, delId)), WRITE_TIMEOUT_MS);
+        await withTimeout(deleteDoc(doc(db, ROUNDS_COLLECTION, delId)), getEffectiveWriteTimeoutMs());
         metrics.deletesSent += 1;
         notifyMetrics(`Suppression tournée distante (${delId})`);
         syncedCount++;
       } catch (e) {
         if (isQuotaError(e)) {
           setGlobalQuotaExceeded(true);
-          savePendingDeletions(deletions.slice(syncedCount));
+          savePendingDeletions([...remainingDeletions, ...deletions.slice(dIdx)]);
           notifyRoundSubscribers();
           return {
             synced: syncedCount,
-            remaining: pending.length + deletions.length,
+            remaining: pending.length + remainingDeletions.length + (deletions.length - dIdx),
+            quotaActive: true,
             error: 'Quota toujours actif',
           };
         }
@@ -956,7 +1037,7 @@ export async function syncPendingRounds(
       try {
         const payload: Record<string, any> = { ...upData, updatedAt: new Date().toISOString() };
         if (!payload.note) payload.note = deleteField();
-        await withTimeout(updateDoc(doc(db, ROUNDS_COLLECTION, upId), payload), WRITE_TIMEOUT_MS);
+        await withTimeout(updateDoc(doc(db, ROUNDS_COLLECTION, upId), payload), getEffectiveWriteTimeoutMs());
         metrics.writesSent += 1;
         notifyMetrics(`Mise à jour tournée distante (${upId})`);
         delete remainingUpdates[upId];
@@ -969,6 +1050,7 @@ export async function syncPendingRounds(
           return {
             synced: syncedCount,
             remaining: pending.length + Object.keys(remainingUpdates).length,
+            quotaActive: true,
             error: 'Quota toujours actif',
           };
         }
@@ -1006,7 +1088,7 @@ export async function syncPendingRounds(
 
         await withTimeout(
           setDoc(doc(db, ROUNDS_COLLECTION, r.id), firestorePayload, { merge: true }),
-          WRITE_TIMEOUT_MS
+          getEffectiveWriteTimeoutMs()
         );
         metrics.writesSent += 1;
         notifyMetrics(`Synchronisation tournée (${r.id})`);
@@ -1020,6 +1102,7 @@ export async function syncPendingRounds(
           return {
             synced: syncedCount,
             remaining: allRemaining.length,
+            quotaActive: true,
             error: 'Quota Firestore encore actif',
           };
         }
@@ -1037,7 +1120,12 @@ export async function syncPendingRounds(
     }
     notifyRoundSubscribers();
 
-    return { synced: syncedCount, remaining: remainingRounds.length };
+    return {
+      synced: syncedCount,
+      remaining: remainingRounds.length,
+      quotaActive: quotaExceededState,
+      error: remainingRounds.length > 0 ? 'Réseau lent ou hors-ligne' : undefined,
+    };
   } finally {
     isSyncInProgress = false;
   }
@@ -1096,7 +1184,7 @@ export async function recordCoffeeRound(roundData: {
   });
 
   try {
-    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    await withTimeout(writePromise, getEffectiveWriteTimeoutMs());
     metrics.writesSent += 1;
     notifyMetrics(`Enregistrement tournée (${targetId})`);
 
@@ -1115,7 +1203,7 @@ export async function recordCoffeeRound(roundData: {
     const isTimeout = err instanceof WriteTimeoutError;
     console.warn(
       isTimeout
-        ? 'Enregistrement Firestore lent (>4.5s) : validation locale immédiate et finalisation en arrière-plan.'
+        ? 'Enregistrement Firestore lent : validation locale immédiate et finalisation en arrière-plan.'
         : 'Enregistrement Firestore différé (quota ou hors-ligne), sauvegarde locale sécurisée:',
       err
     );
@@ -1243,8 +1331,9 @@ export async function updateCoffeeRound(
 
   const writePromise = updateDoc(ref, updatePayload);
   try {
-    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    await withTimeout(writePromise, getEffectiveWriteTimeoutMs());
     metrics.writesSent += 1;
+    if (quotaExceededState) setGlobalQuotaExceeded(false);
     notifyMetrics(`Modification tournée (${id})`);
   } catch (err) {
     const isTimeout = err instanceof WriteTimeoutError;
@@ -1270,6 +1359,7 @@ export async function updateCoffeeRound(
         writePromise
           .then(() => {
             metrics.writesSent += 1;
+            if (quotaExceededState) setGlobalQuotaExceeded(false);
             const currentUpdates = getPendingUpdates();
             delete currentUpdates[id];
             savePendingUpdates(currentUpdates);
@@ -1301,8 +1391,9 @@ export async function deleteCoffeeRound(id: string) {
   const ref = doc(db, ROUNDS_COLLECTION, id);
   const writePromise = deleteDoc(ref);
   try {
-    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    await withTimeout(writePromise, getEffectiveWriteTimeoutMs());
     metrics.deletesSent += 1;
+    if (quotaExceededState) setGlobalQuotaExceeded(false);
     notifyMetrics(`Suppression tournée (${id})`);
   } catch (err) {
     const isTimeout = err instanceof WriteTimeoutError;
@@ -1321,6 +1412,7 @@ export async function deleteCoffeeRound(id: string) {
         writePromise
           .then(() => {
             metrics.deletesSent += 1;
+            if (quotaExceededState) setGlobalQuotaExceeded(false);
             const currentDels = getPendingDeletions().filter((d) => d !== id);
             savePendingDeletions(currentDels);
           })
@@ -1347,14 +1439,16 @@ export async function saveGroupSettings(settings: GroupSettings) {
   const settingsRef = doc(db, SETTINGS_COLLECTION, DEFAULT_SETTINGS_DOC);
   const writePromise = setDoc(settingsRef, settings, { merge: true });
   try {
-    await withTimeout(writePromise, WRITE_TIMEOUT_MS);
+    await withTimeout(writePromise, getEffectiveWriteTimeoutMs());
     metrics.writesSent += 1;
+    if (quotaExceededState) setGlobalQuotaExceeded(false);
     notifyMetrics('Enregistrement réglages');
   } catch (err) {
     if (err instanceof WriteTimeoutError) {
       writePromise
         .then(() => {
           metrics.writesSent += 1;
+          if (quotaExceededState) setGlobalQuotaExceeded(false);
           notifyMetrics('Réglages synchronisés');
         })
         .catch((bgErr) => {
